@@ -1,0 +1,151 @@
+# Tests + coverage, static security analysis, dependency audit, and a secrets
+# scan of the full git history.
+#
+# Copied from the shared workflow in bnlbrght31/ci (private, so a public repo
+# can't call it). Edit there and re-copy; tune the env block below per repo.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "24"
+  COVERAGE_MIN: 0  # fail if line coverage drops below this percent; 0 = report only
+  PYTHON_INSTALL: ""
+  GITLEAKS_VERSION: "8.28.0"
+  GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.d.outputs.python }}
+      node: ${{ steps.d.outputs.node }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: d
+        run: |
+          py=false; node=false
+          if [ -f pyproject.toml ] || [ -f setup.py ] || ls requirements*.txt >/dev/null 2>&1; then py=true; fi
+          if [ -f package.json ]; then node=true; fi
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+          echo "Detected: python=$py node=$node"
+
+  secrets:
+    name: secrets scan (gitleaks, full history)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks (pinned + checksum)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gl.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gl.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP" gitleaks
+      # A false positive can be silenced by adding its fingerprint to .gitleaksignore.
+      - name: Scan
+        run: |
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner -v .
+
+  python:
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-cov bandit pip-audit
+          if [ -n "$PYTHON_INSTALL" ]; then
+            bash -c "$PYTHON_INSTALL"
+          else
+            for f in requirements.txt requirements-dev.txt; do
+              if [ -f "$f" ]; then pip install -r "$f"; fi
+            done
+          fi
+      - name: Tests + coverage
+        run: |
+          printf '[run]\nomit =\n    tests/*\n    */tests/*\n    .venv/*\n    venv/*\n' > "$RUNNER_TEMP/coveragerc"
+          rc=0
+          python -m pytest -q --cov=. --cov-config="$RUNNER_TEMP/coveragerc" --cov-report=term \
+            --cov-fail-under="$COVERAGE_MIN" || rc=$?
+          if [ -f .coverage ]; then
+            { echo "### Python coverage (floor: ${COVERAGE_MIN}%)"; echo;
+              python -m coverage report --rcfile="$RUNNER_TEMP/coveragerc" --format=markdown; } >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+          if [ "$rc" -eq 5 ]; then echo "::warning::No Python tests were collected."; rc=0; fi
+          exit "$rc"
+      - name: Static security analysis (bandit, medium+ severity and confidence)
+        run: bandit -q -r . -x ./tests,./.venv,./venv,./node_modules --severity-level medium --confidence-level medium
+      - name: Dependency audit (pip-audit)
+        run: |
+          if [ -f requirements.txt ]; then
+            pip-audit -r requirements.txt
+          else
+            echo "No requirements.txt; nothing to audit."
+          fi
+
+  node:
+    needs: detect
+    if: needs.detect.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: ${{ hashFiles('package-lock.json') != '' && 'npm' || '' }}
+      - name: Install
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+      - name: Typecheck
+        run: npm run --if-present typecheck
+      - name: Tests + coverage
+        run: |
+          if [ -d node_modules/vitest ]; then
+            v=$(node -p "require('vitest/package.json').version")
+            if [ ! -d node_modules/@vitest/coverage-v8 ]; then
+              npm install --no-save --no-audit --no-fund "@vitest/coverage-v8@$v"
+            fi
+            npx vitest run --coverage --coverage.reporter=text --coverage.reporter=json-summary \
+              --coverage.thresholds.lines="$COVERAGE_MIN"
+            if [ -f coverage/coverage-summary.json ]; then
+              node -e '
+                const t = require("./coverage/coverage-summary.json").total;
+                const row = k => `| ${k} | ${t[k].pct}% | ${t[k].covered}/${t[k].total} |`;
+                console.log(`### Node coverage (floor: ${process.env.COVERAGE_MIN}% lines)\n`);
+                console.log("| | % | covered |\n|---|---|---|");
+                ["lines", "statements", "branches", "functions"].forEach(k => console.log(row(k)));
+              ' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            npm test --if-present
+          fi
+      # Runtime dependencies gate the build; the full report (dev tools too) is informational.
+      # Dependabot opens PRs for both.
+      - name: Dependency audit (runtime deps, high+)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Dependency audit (all deps, report only)
+        run: npm audit || true
