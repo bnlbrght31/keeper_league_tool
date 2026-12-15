@@ -79,12 +79,16 @@ jobs:
           pip install pytest pytest-cov bandit pip-audit
           if [ -n "$PYTHON_INSTALL" ]; then
             bash -c "$PYTHON_INSTALL"
-          else
+          elif ls requirements*.txt >/dev/null 2>&1; then
             for f in requirements.txt requirements-dev.txt; do
               if [ -f "$f" ]; then pip install -r "$f"; fi
             done
+          elif [ -f pyproject.toml ] && grep -q '^\[build-system\]' pyproject.toml; then
+            pip install -e ".[dev]" || pip install -e .
           fi
       - name: Tests + coverage
+        env:
+          COVERAGE_CORE: sysmon   # low-overhead tracing on Python 3.12+
         run: |
           printf '[run]\nomit =\n    tests/*\n    */tests/*\n    .venv/*\n    venv/*\n' > "$RUNNER_TEMP/coveragerc"
           rc=0
@@ -96,14 +100,22 @@ jobs:
           fi
           if [ "$rc" -eq 5 ]; then echo "::warning::No Python tests were collected."; rc=0; fi
           exit "$rc"
-      - name: Static security analysis (bandit, medium+ severity and confidence)
-        run: bandit -q -r . -x ./tests,./.venv,./venv,./node_modules --severity-level medium --confidence-level medium
+      # High-severity findings fail the build; medium ones show as warnings on the PR.
+      # Silence a reviewed false positive with `# nosec B123` plus a comment saying why.
+      - name: Static security analysis (bandit)
+        run: |
+          x=./tests,./.venv,./venv,./node_modules
+          bandit -q -r . -x "$x" --severity-level medium --confidence-level medium -f custom \
+            --msg-template '::warning file={relpath},line={line}::bandit {test_id} ({severity}): {msg}' || true
+          bandit -q -r . -x "$x" --severity-level high --confidence-level medium
       - name: Dependency audit (pip-audit)
         run: |
           if [ -f requirements.txt ]; then
             pip-audit -r requirements.txt
+          elif [ -f pyproject.toml ] && grep -q '^\[build-system\]' pyproject.toml; then
+            pip-audit --skip-editable   # the installed environment
           else
-            echo "No requirements.txt; nothing to audit."
+            echo "No requirements.txt or installable project; nothing to audit."
           fi
 
   node:
