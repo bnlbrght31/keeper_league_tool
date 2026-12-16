@@ -54,6 +54,7 @@ def _exchange_code(code):
         TOKEN_URL,
         data={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT_URI},
         auth=(_client_id(), _client_secret()),
+        timeout=30,
     )
     resp.raise_for_status()
     token = resp.json()
@@ -66,6 +67,7 @@ def _refresh_token(token):
         TOKEN_URL,
         data={"grant_type": "refresh_token", "refresh_token": token["refresh_token"], "redirect_uri": REDIRECT_URI},
         auth=(_client_id(), _client_secret()),
+        timeout=30,
     )
     resp.raise_for_status()
     new_token = resp.json()
